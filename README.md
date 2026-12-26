@@ -21,6 +21,8 @@ niños no puedan interactuar. Se sale únicamente con una contraseña.
 - El panel de desbloqueo aparece con **Ctrl+Alt+Shift+P**.
 - La contraseña se guarda como hash PBKDF2-HMAC-SHA256 (260.000 iteraciones,
   sal aleatoria) en `~/.config/youtube-lock/config.json` con permisos `600`.
+- Las teclas de volumen, brillo, pausa y salto de tiempo siguen funcionando en
+  pantalla completa (ver «Controles durante la reproducción»).
 
 ## Instalación / verificación (otra máquina)
 
@@ -95,6 +97,30 @@ La TTY no comparte el portapapeles con GNOME, así que se divide en dos pasos:
 `./run.sh` sin argumentos guarda el portapapeles y usa el resultado; si no
 hay nada válido, usa el último vídeo guardado y, si no hay ninguno, el de
 demostración.
+
+### Controles durante la reproducción
+
+Con la pantalla bloqueada (panel de contraseña oculto) funcionan estas teclas,
+con un aviso breve en pantalla:
+
+| Tecla | Acción |
+| --- | --- |
+| `Volumen +` / `Volumen -` (o flecha arriba/abajo) | Sube/baja el volumen del sistema un 5 % |
+| `Silenciar` (`Mute`) | Silencia o reactiva el audio del sistema |
+| `Brillo +` / `Brillo -` | Sube/baja el brillo de la pantalla |
+| `Espacio` / `Play-Pausa` | Pausa o reanuda el vídeo |
+| `←` / `→` o `Retroceder` / `Avanzar` | Retrocede o avanza 10 s en el vídeo |
+
+- El volumen usa `wpctl` (PipeWire), `pactl` (PulseAudio) o `amixer` (ALSA),
+  según lo que haya instalado.
+- El brillo usa `brightnessctl`, el servicio de energía de Cinnamon/GNOME
+  (`csd-power` por D-Bus), `/sys/class/backlight` o, como último recurso en
+  X11, `xrandr`.
+- Si se pausa a mano, la app respeta la pausa (no la reanuda sola); sigue
+  vigilando el final del vídeo para bloquear la sesión al terminar.
+- Con el panel de contraseña abierto, las flechas y `Espacio` se usan
+  normalmente en el campo de texto; el resto del teclado sigue bloqueado
+  igual que antes.
 
 La primera vez pide crear la contraseña. Después:
 

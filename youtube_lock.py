@@ -77,6 +77,75 @@ KICK_JS = """
 })()
 """
 
+# Cuando el usuario pausa a mano no se reanuda el vídeo, solo se vigila si
+# ha terminado o sigue en pausa (para poder bloquear la sesión al acabar).
+STATUS_JS = """
+(() => {
+    try {
+        var frame = document.querySelector("iframe");
+        var video = frame && frame.contentDocument
+            && frame.contentDocument.querySelector("video");
+        if (!video) { return "sin-video"; }
+        if (video.ended) { return "terminado"; }
+        if (video.paused) { return "pausado"; }
+        return "sonando";
+    } catch (e) { return String(e); }
+})()
+"""
+
+TOGGLE_JS = """
+(() => {
+    try {
+        var frame = document.querySelector("iframe");
+        var video = frame && frame.contentDocument
+            && frame.contentDocument.querySelector("video");
+        if (!video) { return "sin-video"; }
+        if (video.ended) { video.currentTime = 0; }
+        if (video.paused || video.ended) {
+            var p = video.play();
+            if (p && p.catch) { p.catch(function () {}); }
+            return "reanudado";
+        }
+        video.pause();
+        return "pausado";
+    } catch (e) { return String(e); }
+})()
+"""
+
+# __DELTA__ se sustituye por los segundos a saltar (positivo o negativo).
+SEEK_JS = """
+(() => {
+    try {
+        var frame = document.querySelector("iframe");
+        var video = frame && frame.contentDocument
+            && frame.contentDocument.querySelector("video");
+        if (!video) { return "sin-video"; }
+        if (!isFinite(video.duration)) { return "sin-duracion"; }
+        var t = video.currentTime + __DELTA__;
+        t = Math.max(0, Math.min(video.duration - 0.5, t));
+        video.currentTime = t;
+        return "t=" + Math.floor(t) + ";" + Math.floor(video.duration);
+    } catch (e) { return String(e); }
+})()
+"""
+
+# Teclas multimedia (los símbolos XF86 no están como constantes en PyGObject).
+def _keyval(name: str) -> int:
+    return Gdk.keyval_from_name(name)
+
+
+SEEK_SECONDS = 10
+VOLUME_STEP = 5  # porcentaje que usan wpctl/pactl/amixer
+
+KEY_VOLUME_UP = _keyval("XF86AudioRaiseVolume")
+KEY_VOLUME_DOWN = _keyval("XF86AudioLowerVolume")
+KEY_VOLUME_MUTE = _keyval("XF86AudioMute")
+KEY_BRIGHTNESS_UP = _keyval("XF86MonBrightnessUp")
+KEY_BRIGHTNESS_DOWN = _keyval("XF86MonBrightnessDown")
+KEY_PLAY_PAUSE = {_keyval("XF86AudioPlay"), _keyval("XF86AudioPause")}
+KEY_SEEK_BACK = {_keyval("XF86AudioRewind"), _keyval("XF86AudioPrev")}
+KEY_SEEK_FORWARD = {_keyval("XF86AudioForward"), _keyval("XF86AudioNext")}
+
 CSS = b"""
 .lock-window { background-color: #000000; }
 .input-shield { background-color: transparent; }
@@ -91,6 +160,14 @@ CSS = b"""
 .lock-error { color: #ff6b6b; font-size: 13px; }
 .lock-entry { font-size: 18px; padding: 9px 11px; border-radius: 8px; }
 .lock-button { font-size: 16px; padding: 9px 20px; border-radius: 8px; }
+.lock-osd {
+    background-color: rgba(0, 0, 0, 0.78);
+    color: #ffffff;
+    font-size: 26px;
+    font-weight: 600;
+    border-radius: 14px;
+    padding: 12px 24px;
+}
 """
 
 
@@ -198,6 +275,204 @@ def parse_qs_value(query: str, key: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Controles del sistema (volumen y brillo)
+# ---------------------------------------------------------------------------
+
+def format_time(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    minutes, secs = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def _run(cmd: list[str], timeout: float = 3.0) -> subprocess.CompletedProcess | None:
+    """Ejecuta un comando del sistema sin lanzar excepciones."""
+    env = dict(os.environ, LC_ALL="C")
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _volume_label(percent: int, muted: bool) -> str:
+    return "Silencio" if muted else f"Volumen {percent} %"
+
+
+def _wpctl_volume() -> tuple[int, bool] | None:
+    proc = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+    if proc is None or proc.returncode != 0:
+        return None
+    match = re.search(r"Volume:\s*([0-9.]+)", proc.stdout)
+    if not match:
+        return None
+    return round(float(match.group(1)) * 100), "[MUTED]" in proc.stdout
+
+
+def _pactl_volume() -> tuple[int, bool] | None:
+    proc = _run(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
+    if proc is None or proc.returncode != 0:
+        return None
+    match = re.search(r"(\d+)%", proc.stdout)
+    if not match:
+        return None
+    mute = _run(["pactl", "get-sink-mute", "@DEFAULT_SINK@"])
+    muted = bool(mute and mute.returncode == 0 and "yes" in mute.stdout.lower())
+    return int(match.group(1)), muted
+
+
+def _amixer_volume() -> tuple[int, bool] | None:
+    proc = _run(["amixer", "get", "Master"])
+    if proc is None or proc.returncode != 0:
+        return None
+    match = re.search(r"\[(\d+)%\]", proc.stdout)
+    if not match:
+        return None
+    return int(match.group(1)), "[off]" in proc.stdout
+
+
+def change_volume(direction: int) -> str:
+    """Sube o baja el volumen del sistema. Devuelve el texto para el OSD."""
+    if _wpctl_volume() is not None:
+        step = f"{VOLUME_STEP}%+" if direction > 0 else f"{VOLUME_STEP}%-"
+        proc = _run(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", step])
+        if proc is not None and proc.returncode == 0:
+            vol = _wpctl_volume()
+            if vol is not None:
+                percent, muted = vol
+                if muted and direction > 0:
+                    _run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+                    vol = _wpctl_volume() or vol
+                    percent, muted = vol
+                return _volume_label(percent, muted)
+
+    if _pactl_volume() is not None:
+        step = f"+{VOLUME_STEP}%" if direction > 0 else f"-{VOLUME_STEP}%"
+        proc = _run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", step])
+        if proc is not None and proc.returncode == 0:
+            if direction > 0:
+                _run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "no"])
+            vol = _pactl_volume()
+            if vol is not None:
+                return _volume_label(*vol)
+
+    if _amixer_volume() is not None:
+        step = f"{VOLUME_STEP}%+" if direction > 0 else f"{VOLUME_STEP}%-"
+        proc = _run(["amixer", "-q", "sset", "Master", step])
+        if proc is not None and proc.returncode == 0:
+            if direction > 0:
+                _run(["amixer", "-q", "sset", "Master", "unmute"])
+            vol = _amixer_volume()
+            if vol is not None:
+                return _volume_label(*vol)
+
+    return "Volumen no disponible"
+
+
+def toggle_mute() -> str:
+    """Silencia o reactiva el audio del sistema."""
+    if _wpctl_volume() is not None:
+        proc = _run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        if proc is not None and proc.returncode == 0:
+            vol = _wpctl_volume()
+            if vol is not None:
+                return _volume_label(*vol)
+
+    if _pactl_volume() is not None:
+        proc = _run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+        if proc is not None and proc.returncode == 0:
+            vol = _pactl_volume()
+            if vol is not None:
+                return _volume_label(*vol)
+
+    if _amixer_volume() is not None:
+        proc = _run(["amixer", "-q", "sset", "Master", "toggle"])
+        if proc is not None and proc.returncode == 0:
+            vol = _amixer_volume()
+            if vol is not None:
+                return _volume_label(*vol)
+
+    return "Silencio no disponible"
+
+
+# Servicios D-Bus de brillo de pantalla en Cinnamon y GNOME:
+# (nombre, ruta del objeto, interfaz)
+BRIGHTNESS_DBUS = (
+    (
+        "org.cinnamon.SettingsDaemon.Power",
+        "/org/cinnamon/SettingsDaemon/Power",
+        "org.cinnamon.SettingsDaemon.Power.Screen",
+    ),
+    (
+        "org.gnome.SettingsDaemon.Power",
+        "/org/gnome/SettingsDaemon/Power",
+        "org.gnome.SettingsDaemon.Power.Screen",
+    ),
+)
+
+
+def _dbus_brightness_step(direction: int) -> int | None:
+    """Ajusta el brillo con csd-power. Devuelve % o -1 si no se pudo leer."""
+    method = "StepUp" if direction > 0 else "StepDown"
+    for dest, path, iface in BRIGHTNESS_DBUS:
+        proc = _run([
+            "gdbus", "call", "--session", "--dest", dest,
+            "--object-path", path, "--method", f"{iface}.{method}",
+        ])
+        if proc is None or proc.returncode != 0:
+            continue
+        query = _run([
+            "gdbus", "call", "--session", "--dest", dest,
+            "--object-path", path, "--method", f"{iface}.GetPercentage",
+        ])
+        if query is not None and query.returncode == 0:
+            match = re.search(r"uint32\s+(\d+)", query.stdout)
+            if match:
+                return int(match.group(1))
+        return -1
+    return None
+
+
+def _brightnessctl_step(direction: int) -> int | None:
+    step = f"{VOLUME_STEP}%+" if direction > 0 else f"{VOLUME_STEP}%-"
+    proc = _run(["brightnessctl", "-q", "set", step])
+    if proc is None or proc.returncode != 0:
+        return None
+    cur = _run(["brightnessctl", "get"])
+    top = _run(["brightnessctl", "max"])
+    if cur is not None and top is not None and cur.returncode == 0 and top.returncode == 0:
+        try:
+            return round(int(cur.stdout.strip()) * 100 / int(top.stdout.strip()))
+        except (ValueError, ZeroDivisionError):
+            pass
+    return -1
+
+
+def _sysfs_brightness_step(direction: int) -> int | None:
+    for path in sorted(Path("/sys/class/backlight").glob("*/brightness")):
+        try:
+            maximum = int(path.with_name("max_brightness").read_text().strip())
+            current = int(path.read_text().strip())
+            delta = max(1, round(maximum * VOLUME_STEP / 100))
+            new = max(1, min(maximum, current + direction * delta))
+            path.write_text(str(new))
+            return round(new * 100 / maximum)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def change_brightness(direction: int) -> int | None:
+    """Cambia el brillo del sistema. Devuelve el % nuevo, -1 o None si falla."""
+    for func in (_brightnessctl_step, _dbus_brightness_step, _sysfs_brightness_step):
+        result = func(direction)
+        if result is not None:
+            return result
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Bloqueo de sesión
 # ---------------------------------------------------------------------------
 
@@ -240,6 +515,11 @@ class LockWindow(Gtk.Window):
         self.video_loaded = False
         self._kick_attempts = 0
         self._keyboard_grabbed = False
+        self._user_paused = False
+        self._pending_seek_delta = 0
+        self._osd_timeout_id = 0
+        self._xrandr_level = 1.0
+        self._xrandr_touched: str | None = None
 
         self.get_style_context().add_class("lock-window")
         self.set_decorated(False)
@@ -316,9 +596,19 @@ class LockWindow(Gtk.Window):
         self.panel.set_size_request(440, -1)
         self.panel.set_no_show_all(True)
 
+        # Aviso breve en pantalla (volumen, brillo, pausa, salto de tiempo).
+        self.osd = Gtk.Label(label="")
+        self.osd.get_style_context().add_class("lock-osd")
+        self.osd.set_halign(Gtk.Align.CENTER)
+        self.osd.set_valign(Gtk.Align.START)
+        self.osd.set_margin_top(48)
+        self.osd.set_can_focus(False)
+        self.osd.set_no_show_all(True)
+
         overlay = Gtk.Overlay()
         overlay.add(self.webview)
         overlay.add_overlay(self.shield)
+        overlay.add_overlay(self.osd)
         overlay.add_overlay(self.panel)
         self.add(overlay)
 
@@ -437,15 +727,7 @@ iframe {{
         else:
             self.webview.run_javascript(script, None, callback, None)
 
-    def _kick_playback(self):
-        self._kick_attempts += 1
-        try:
-            self._eval_js(KICK_JS, self._on_kick_done)
-        except (GLib.Error, TypeError) as exc:
-            debug("kick no enviado:", exc)
-        return False
-
-    def _on_kick_done(self, _webview, res, _user):
+    def _js_result(self, res) -> str:
         try:
             if HAS_EVAL_JS:
                 value = self.webview.evaluate_javascript_finish(res)
@@ -453,18 +735,125 @@ iframe {{
                 value = self.webview.run_javascript_finish(res)
                 if hasattr(value, "get_js_value"):
                     value = value.get_js_value()
-            result = value.to_string()
+            return value.to_string()
         except (GLib.Error, TypeError, AttributeError) as exc:
-            debug("kick error:", exc)
-            result = "error"
+            debug("js error:", exc)
+            return "error"
+
+    def _kick_playback(self):
+        self._kick_attempts += 1
+        try:
+            # En pausa manual no se llama a play(): solo se vigila el estado.
+            script = STATUS_JS if self._user_paused else KICK_JS
+            self._eval_js(script, self._on_kick_done)
+        except (GLib.Error, TypeError) as exc:
+            debug("kick no enviado:", exc)
+        return False
+
+    def _on_kick_done(self, _webview, res, _user):
+        result = self._js_result(res)
         debug(f"kick #{self._kick_attempts}:", result)
         if result == "terminado":
             # Fin del vídeo: bloquear la máquina y dejar de reprogramar kicks.
             GLib.idle_add(self._on_video_finished)
             return False
-        # Revisar menos a menudo cuando ya suena, para reanudar si YouTube lo
-        # pausa (anuncios, por ejemplo).
-        GLib.timeout_add(6000 if result == "sonando" else 2500, self._kick_playback)
+        # Revisar menos a menudo cuando ya suena o está en pausa manual, para
+        # reanudar si YouTube lo pausa (anuncios, por ejemplo).
+        GLib.timeout_add(6000 if result in ("sonando", "pausado") else 2500, self._kick_playback)
+        return False
+
+    # -- controles de reproducción -----------------------------------------
+
+    def _show_osd(self, text: str, timeout_ms: int = 1200) -> None:
+        self.osd.set_text(text)
+        self.osd.show()
+        if self._osd_timeout_id:
+            GLib.source_remove(self._osd_timeout_id)
+        self._osd_timeout_id = GLib.timeout_add(timeout_ms, self._hide_osd)
+
+    def _hide_osd(self):
+        self._osd_timeout_id = 0
+        self.osd.hide()
+        return False
+
+    def _toggle_playback(self) -> None:
+        try:
+            self._eval_js(TOGGLE_JS, self._on_toggle_done)
+        except (GLib.Error, TypeError) as exc:
+            debug("toggle no enviado:", exc)
+
+    def _on_toggle_done(self, _webview, res, _user):
+        result = self._js_result(res)
+        debug("toggle:", result)
+        if result == "pausado":
+            self._user_paused = True
+            self._show_osd("Pausa")
+        elif result == "reanudado":
+            self._user_paused = False
+            self._show_osd("Reproduciendo")
+        elif result == "sin-video":
+            self._show_osd("Vídeo no disponible")
+
+    def _seek(self, delta: int) -> None:
+        self._pending_seek_delta = delta
+        script = SEEK_JS.replace("__DELTA__", str(int(delta)))
+        try:
+            self._eval_js(script, self._on_seek_done)
+        except (GLib.Error, TypeError) as exc:
+            debug("seek no enviado:", exc)
+
+    def _on_seek_done(self, _webview, res, _user):
+        result = self._js_result(res)
+        debug("seek:", result)
+        if result.startswith("t="):
+            try:
+                current = int(result[2:].split(";")[0])
+            except (ValueError, IndexError):
+                return
+            symbol = "⏩" if self._pending_seek_delta >= 0 else "⏪"
+            self._show_osd(f"{symbol} {format_time(current)}")
+        elif result == "sin-duracion":
+            self._show_osd("Duración desconocida")
+        elif result == "sin-video":
+            self._show_osd("Vídeo no disponible")
+
+    def _brightness_step(self, direction: int) -> None:
+        result = change_brightness(direction)
+        if result is None:
+            result = self._xrandr_brightness_step(direction)
+        if result is None:
+            self._show_osd("Brillo no disponible")
+        elif result < 0:
+            self._show_osd("Brillo ajustado")
+        else:
+            self._show_osd(f"Brillo {result} %")
+
+    def _xrandr_brightness_step(self, direction: int) -> int | None:
+        """Último recurso en X11: atenuar la salida con xrandr (software)."""
+        proc = _run(["xrandr", "--query"])
+        if proc is None or proc.returncode != 0:
+            return None
+        output = None
+        for line in proc.stdout.splitlines():
+            match = re.match(r"^(\S+)\s+connected", line)
+            if match:
+                output = match.group(1)
+                if " primary " in f" {line} ":
+                    break
+        if output is None:
+            return None
+        level = max(0.1, min(1.0, self._xrandr_level + direction * 0.1))
+        proc = _run(["xrandr", "--output", output, "--brightness", f"{level:.2f}"])
+        if proc is None or proc.returncode != 0:
+            return None
+        self._xrandr_level = level
+        self._xrandr_touched = output
+        return round(level * 100)
+
+    def _restore_xrandr_brightness(self) -> None:
+        if self._xrandr_touched:
+            _run(["xrandr", "--output", self._xrandr_touched, "--brightness", "1.0"])
+            self._xrandr_touched = None
 
     def _on_video_finished(self) -> None:
         """El vídeo terminó: bloquear la sesión del sistema y cerrar la app."""
@@ -538,6 +927,7 @@ iframe {{
 
     def _on_window_destroy(self, *_args):
         self._ungrab_keyboard()
+        self._restore_xrandr_brightness()
 
     def _on_delete(self, *_args):
         return False if self.windowed else True
@@ -586,6 +976,9 @@ iframe {{
                 self.show_panel()
             return True
 
+        if self._handle_media_key(event.keyval, state):
+            return True
+
         if self.panel_visible:
             # Dejar escribir en el campo, pero bloquear atajos con Ctrl/Alt.
             if state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK):
@@ -593,6 +986,58 @@ iframe {{
             return False
 
         return True  # con el panel oculto, se traga todo el teclado
+
+    def _handle_media_key(self, keyval: int, state: int) -> bool:
+        """Teclas de volumen, brillo y control del vídeo.
+
+        Las teclas multimedia (XF86) funcionan siempre; Espacio y flechas solo
+        con el panel oculto (con el panel visible, el campo de contraseña las
+        necesita). El resto del teclado sigue bloqueado como antes.
+        """
+        if keyval == KEY_VOLUME_UP:
+            self._show_osd(change_volume(+1))
+            return True
+        if keyval == KEY_VOLUME_DOWN:
+            self._show_osd(change_volume(-1))
+            return True
+        if keyval == KEY_VOLUME_MUTE:
+            self._show_osd(toggle_mute())
+            return True
+        if keyval == KEY_BRIGHTNESS_UP:
+            self._brightness_step(+1)
+            return True
+        if keyval == KEY_BRIGHTNESS_DOWN:
+            self._brightness_step(-1)
+            return True
+        if keyval in KEY_PLAY_PAUSE:
+            self._toggle_playback()
+            return True
+        if keyval in KEY_SEEK_FORWARD:
+            self._seek(+SEEK_SECONDS)
+            return True
+        if keyval in KEY_SEEK_BACK:
+            self._seek(-SEEK_SECONDS)
+            return True
+
+        if self.panel_visible or state:
+            return False
+
+        if keyval == Gdk.KEY_space:
+            self._toggle_playback()
+            return True
+        if keyval == Gdk.KEY_Right:
+            self._seek(+SEEK_SECONDS)
+            return True
+        if keyval == Gdk.KEY_Left:
+            self._seek(-SEEK_SECONDS)
+            return True
+        if keyval == Gdk.KEY_Up:
+            self._show_osd(change_volume(+1))
+            return True
+        if keyval == Gdk.KEY_Down:
+            self._show_osd(change_volume(-1))
+            return True
+        return False
 
     def _on_entry_key(self, _widget, event):
         if event.keyval == Gdk.KEY_Escape:
