@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 VIDEO ?= aqz-KE-bpKQ
 
-.PHONY: help setup doctor doctor-kiosk run kiosk reset check
+.PHONY: help setup doctor doctor-kiosk run kiosk reset check test
 
 help:
 	@echo "youtube-lock"
@@ -13,7 +13,8 @@ help:
 	@echo "  make run [VIDEO=URL_o_ID]  Ejecuta en la sesión gráfica actual"
 	@echo "  make kiosk [VIDEO=URL_o_ID]  Ejecuta en modo kiosco (desde TTY)"
 	@echo "  make reset        Borra la contraseña guardada"
-	@echo "  make check        Chequeo rápido de sintaxis"
+	@echo "  make check        Sintaxis y tests automatizados"
+	@echo "  make test         Solo los tests automatizados"
 
 setup:
 	@echo "Instalando dependencias del sistema..."
@@ -31,7 +32,10 @@ doctor:
 doctor-kiosk:
 	@bash ./doctor.sh --kiosk
 
-check:
+test:
+	python3 -m unittest discover -s tests -v
+
+check: test
 	python3 -m py_compile youtube_lock.py
 	bash -n run.sh
 	bash -n guarda.sh
